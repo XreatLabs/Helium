@@ -858,38 +858,89 @@ module.exports.load = async function (app, db) {
 
   /**
    * POST /api/dashboard/servers/:serverId/renew
-   * Renew/refresh a server (reinstall)
+   * Extend the expiration date by one renewal period and lift a renewal suspension.
+   * Does not charge coins.
    */
   app.post('/api/dashboard/servers/:serverId/renew', requireApiKey(['servers.manage', '*']), async (req, res) => {
     try {
-      const serverId = req.params.serverId;
+      // Read fresh, so that changes made in the admin panel apply without a restart
+      const currentSettings = JSON.parse(fs.readFileSync('./settings.json', 'utf8'));
+      const renewal = currentSettings.api.client.allow.renewsuspendsystem;
 
-      // Trigger server reinstall via Pterodactyl API
-      const response = await fetch(
-        `${settings.pterodactyl.domain}/api/application/servers/${serverId}/reinstall`,
-        {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${settings.pterodactyl.key}`,
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-          }
-        }
-      );
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        return res.status(response.status).json({
-          error: 'Pterodactyl API Error',
-          message: 'Failed to renew server',
-          details: errorText
+      if (!renewal?.enabled) {
+        return res.status(409).json({
+          error: 'Conflict',
+          message: 'The renewal system is disabled'
         });
+      }
+
+      const pteroHeaders = {
+        'Authorization': `Bearer ${currentSettings.pterodactyl.key}`,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      };
+      const serverUrl = `${currentSettings.pterodactyl.domain}/api/application/servers/${encodeURIComponent(req.params.serverId)}`;
+
+      const serverResponse = await fetch(serverUrl, { headers: pteroHeaders });
+      if (!serverResponse.ok) {
+        const notFound = serverResponse.status === 404;
+        return res.status(notFound ? 404 : 502).json({
+          error: notFound ? 'Not Found' : 'Pterodactyl API Error',
+          message: notFound ? 'Server not found' : 'Failed to get server details'
+        });
+      }
+
+      const server = (await serverResponse.json()).attributes;
+      const serverId = server.id;
+
+      // Without an expiration date the server never expires, and renewing would give it one
+      const currentExpiry = await db.get(`server-expiry-${serverId}`);
+      if (!currentExpiry) {
+        return res.status(409).json({
+          error: 'Conflict',
+          message: 'This server has no expiration date'
+        });
+      }
+
+      // Lift the suspension first, so that a failure leaves the expiration date unchanged
+      const wasSuspended = !!(await db.get(`server-suspended-${serverId}`));
+      if (wasSuspended) {
+        const unsuspendResponse = await fetch(`${serverUrl}/unsuspend`, {
+          method: 'POST',
+          headers: pteroHeaders
+        });
+        if (!unsuspendResponse.ok) {
+          return res.status(502).json({
+            error: 'Pterodactyl API Error',
+            message: 'Failed to unsuspend the server. It was not renewed'
+          });
+        }
+        await db.delete(`server-suspended-${serverId}`);
+      }
+
+      const newExpiry = Math.max(currentExpiry, Date.now()) + renewal.renewalperiod * 24 * 60 * 60 * 1000;
+      await db.set(`server-expiry-${serverId}`, newExpiry);
+      const expiresAt = new Date(newExpiry).toISOString();
+
+      log('server renewed', `API key renewed server ${server.name} (ID: ${serverId}). New expiry: ${expiresAt}`);
+
+      try {
+        const { triggerEvent } = require('../lib/integrations');
+        await triggerEvent('server.renewed', {
+          serverId: serverId,
+          serverName: server.name,
+          coinsSpent: 0,
+          newExpiry: expiresAt,
+          renewalDays: renewal.renewalperiod
+        });
+      } catch (err) {
+        console.error('Webhook error:', err);
       }
 
       res.json({
         success: true,
-        message: 'Server renewal initiated successfully',
-        data: { serverId: serverId }
+        message: 'Server renewed successfully',
+        data: { serverId: serverId, expiresAt: expiresAt, unsuspended: wasSuspended }
       });
     } catch (error) {
       console.error('Error renewing server:', error);
